@@ -476,7 +476,7 @@ class TestBuildResponseHeaders:
         assert "content-type" in headers
         assert "content-length" not in headers
 
-    def test_keeps_content_length_for_non_sse(self):
+    def test_strips_content_length_for_non_sse(self):
         resp = MagicMock()
         resp.headers = MagicMock()
         resp.headers.items.return_value = [
@@ -484,7 +484,22 @@ class TestBuildResponseHeaders:
             ("content-length", "123"),
         ]
         headers = _build_response_headers(resp, is_sse=False)
-        assert "content-length" in headers
+        assert "content-type" in headers
+        assert "content-length" not in headers
+
+    def test_strips_content_encoding(self):
+        resp = MagicMock()
+        resp.headers = MagicMock()
+        resp.headers.items.return_value = [
+            ("content-type", "text/event-stream"),
+            ("content-encoding", "br"),
+            ("Content-Encoding", "gzip"),
+            ("content-length", "123"),
+        ]
+        headers = _build_response_headers(resp, is_sse=True)
+        assert "content-type" in headers
+        assert not any(k.lower() == "content-encoding" for k in headers)
+        assert not any(k.lower() == "content-length" for k in headers)
 
     def test_case_insensitive_strip(self):
         resp = MagicMock()
