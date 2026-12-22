@@ -15,7 +15,21 @@ from unittest import mock
 import pytest
 
 import ds_cc_proxy.__main__ as main_module
-from ds_cc_proxy.__main__ import _stop, main
+from ds_cc_proxy.__main__ import _is_process_alive, _stop, main
+
+# ---------------------------------------------------------------------------
+# _is_process_alive
+# ---------------------------------------------------------------------------
+
+
+class TestIsProcessAlive:
+    def test_current_process_is_alive(self):
+        assert _is_process_alive(os.getpid()) is True
+
+    def test_non_positive_pid_is_not_alive(self):
+        assert _is_process_alive(0) is False
+        assert _is_process_alive(-1) is False
+
 
 # ---------------------------------------------------------------------------
 # _stop
@@ -43,6 +57,7 @@ class TestStop:
             if sig == signal.SIGTERM:
                 raise ProcessLookupError
 
+        monkeypatch.setattr(main_module, "_is_process_alive", lambda pid: True)
         monkeypatch.setattr(main_module.os, "kill", fake_kill)
         unlinked = []
         monkeypatch.setattr(main_module.os, "unlink", unlinked.append)
@@ -63,9 +78,10 @@ class TestStop:
 
         def fake_kill(pid, sig):
             kills.append((pid, sig))
-            if sig == 0:
-                raise ProcessLookupError
 
+        # 第一次存活探测返回 True (进程在), SIGTERM 后返回 False (已退出)
+        alive = iter([True, False])
+        monkeypatch.setattr(main_module, "_is_process_alive", lambda pid: next(alive))
         monkeypatch.setattr(main_module.os, "kill", fake_kill)
         monkeypatch.setattr(main_module.time, "sleep", lambda _: None)
         unlinked = []
@@ -73,7 +89,7 @@ class TestStop:
 
         _stop("/tmp/run.pid")
 
-        assert kills == [(7, signal.SIGTERM), (7, 0)]
+        assert kills == [(7, signal.SIGTERM)]
         assert unlinked == ["/tmp/run.pid"]
         assert "stopped gracefully" in capsys.readouterr().out
 
@@ -87,8 +103,9 @@ class TestStop:
 
         def fake_kill(pid, sig):
             kills.append((pid, sig))
-            # 对信号 0 (存活探测) 不抛异常 → 进程一直存活
 
+        # 存活探测恒为 True → 10 次重试后强制终止 (Windows 无 SIGKILL 时退化为 SIGTERM)
+        monkeypatch.setattr(main_module, "_is_process_alive", lambda pid: True)
         monkeypatch.setattr(main_module.os, "kill", fake_kill)
         monkeypatch.setattr(main_module.time, "sleep", lambda _: None)
         unlinked = []
@@ -96,10 +113,8 @@ class TestStop:
 
         _stop("/tmp/run.pid")
 
-        # SIGTERM + 10 次存活探测 + SIGKILL
-        assert kills[0] == (99, signal.SIGTERM)
-        assert kills[1:11] == [(99, 0)] * 10
-        assert kills[11] == (99, signal.SIGKILL)
+        force_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        assert kills == [(99, signal.SIGTERM), (99, force_sig)]
         assert unlinked == ["/tmp/run.pid"]
         assert "forced" in capsys.readouterr().out
 
@@ -257,7 +272,7 @@ class TestMainPidfile:
         with os.fdopen(fd, "w") as f:
             f.write("555\n")
         monkeypatch.setattr(sys, "argv", ["ds-cc-proxy", "--pidfile", pidfile])
-        monkeypatch.setattr(main_module.os, "kill", lambda pid, sig: None)
+        monkeypatch.setattr(main_module, "_is_process_alive", lambda pid: True)
 
         with pytest.raises(SystemExit) as exc:
             main()
@@ -291,11 +306,8 @@ class TestMainPidfile:
         with os.fdopen(fd, "w") as f:
             f.write("999\n")
 
-        def fake_kill(pid, sig):
-            raise ProcessLookupError
-
         monkeypatch.setattr(sys, "argv", ["ds-cc-proxy", "--pidfile", pidfile])
-        monkeypatch.setattr(main_module.os, "kill", fake_kill)
+        monkeypatch.setattr(main_module, "_is_process_alive", lambda pid: False)
         monkeypatch.setattr(main_module.uvicorn, "run", lambda *a, **k: None)
         monkeypatch.setattr(main_module.os, "getpid", lambda: 888)
         state, _ = _record_fd_ops(monkeypatch)
