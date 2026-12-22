@@ -18,6 +18,48 @@ from ds_cc_proxy.proxy import DUMP_DIR, HOST, LOG_LEVEL, PORT, create_app
 PIDFILE_DEFAULT = "/tmp/ds-cc-proxy.pid"
 
 
+def _is_process_alive(pid: int) -> bool:
+    """Return True if a process with the given PID is currently running."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == still_active
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _stop(pidfile: str):
     """Stop the proxy: read PID → SIGTERM → wait → SIGKILL (force-kill on timeout)."""
     if not os.path.exists(pidfile):
@@ -29,18 +71,27 @@ def _stop(pidfile: str):
 
     print(f"Stopping ds-cc-proxy (PID {pid})...")
 
+    if not _is_process_alive(pid):
+        print("Process not found, cleaning up PID file")
+        try:
+            os.unlink(pidfile)
+        except FileNotFoundError:
+            pass
+        return
+
     try:
         os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, OSError):
         print("Process not found, cleaning up PID file")
-        os.unlink(pidfile)
+        try:
+            os.unlink(pidfile)
+        except FileNotFoundError:
+            pass
         return
 
     for _ in range(10):
         time.sleep(0.5)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not _is_process_alive(pid):
             print("Proxy stopped gracefully")
             try:
                 os.unlink(pidfile)
@@ -49,9 +100,10 @@ def _stop(pidfile: str):
             return
 
     print("Graceful shutdown timed out, sending SIGKILL...")
+    force_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
     try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
+        os.kill(pid, force_sig)
+    except (ProcessLookupError, OSError):
         pass
     try:
         os.unlink(pidfile)
@@ -125,20 +177,27 @@ def main():
         )
     except FileExistsError:
         # PID file exists — check if process is still alive
+        pid = None
         try:
             with open(pidfile) as f:
                 pid = int(f.read().strip())
-            os.kill(pid, 0)
+        except (OSError, ValueError):
+            pid = None
+
+        if pid is not None and _is_process_alive(pid):
             print(f"Proxy already running (PID {pid}), use --stop first")
             sys.exit(1)
-        except (OSError, ValueError):
-            # Process is dead or PID file is corrupt — clean up and retry
+
+        # Process is dead or PID file is corrupt — clean up and retry
+        try:
             os.unlink(pidfile)
-            pidfd = os.open(
-                pidfile,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                stat.S_IRUSR | stat.S_IWUSR,
-            )
+        except FileNotFoundError:
+            pass
+        pidfd = os.open(
+            pidfile,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            stat.S_IRUSR | stat.S_IWUSR,
+        )
 
     with os.fdopen(pidfd, "w") as f:
         f.write(str(os.getpid()))
