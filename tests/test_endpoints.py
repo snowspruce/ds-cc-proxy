@@ -78,10 +78,13 @@ async def test_usage_endpoint_structure(client):
 class _FakeUpstreamResp:
     """Fake httpx streaming response exposing aiter_bytes/headers/status/aclose."""
 
-    def __init__(self, chunks, content_type="text/event-stream", status_code=200):
+    def __init__(self, chunks, content_type="text/event-stream", status_code=200, headers=None):
         self._chunks = chunks
         self.status_code = status_code
-        self.headers = httpx.Headers({"content-type": content_type, "x-custom": "yes"})
+        merged = {"content-type": content_type, "x-custom": "yes"}
+        if headers:
+            merged.update(headers)
+        self.headers = httpx.Headers(merged)
 
     async def aiter_bytes(self):
         for chunk in self._chunks:
@@ -272,3 +275,46 @@ async def test_client_disconnect_during_body_returns_499():
     }
     await app(scope, receive, send)
     assert sent[0]["status"] == 499
+
+
+@pytest.mark.asyncio
+async def test_proxy_requests_identity_encoding_and_strips_encoding_headers(monkeypatch):
+    """回归: Claude Code (Bun) 带 `Accept-Encoding: br` 时上游 CloudFront 会连 SSE
+    一起 Brotli 压缩; httpx 无 brotli 解码器时原样透传, 过滤分支按 UTF-8 解码将其
+    破坏, 客户端解压报 `Decompression error: BrotliDecompressionError`。
+    代理应向上游要求明文, 且不再透传 content-encoding / content-length。"""
+    proxy_module._shutting_down = False
+    proxy_module._circuit_state = "closed"
+    proxy_module._circuit_failure_times.clear()
+    proxy_module._circuit_failure_weight = 0.0
+
+    sse_chunk = b'event: message_start\ndata: {"type":"message_start"}\n\n'
+    fake_resp = _FakeUpstreamResp(
+        [sse_chunk],
+        headers={"content-encoding": "br", "content-length": "123"},
+    )
+    fake_client = _FakeClient(fake_resp)
+    monkeypatch.setattr(proxy_module, "_get_client", lambda: fake_client)
+
+    app = create_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        payload = {
+            "model": "deepseek-v4-pro",
+            "stream": True,
+            "thinking": {"type": "disabled"},
+        }
+        resp = await c.post(
+            "/v1/messages",
+            json=payload,
+            headers={"accept-encoding": "gzip, deflate, br, zstd"},
+        )
+        assert resp.status_code == 200
+        assert sse_chunk in resp.content
+        assert "content-encoding" not in resp.headers
+        assert "content-length" not in resp.headers
+
+    built = fake_client.built
+    assert built is not None
+    sent_headers = {k.lower(): v for k, v in built[2].items()}
+    assert sent_headers["accept-encoding"] == "identity"

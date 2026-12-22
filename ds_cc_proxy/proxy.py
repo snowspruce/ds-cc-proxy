@@ -1125,9 +1125,10 @@ def _summarize_request(data: dict) -> dict:
 
 
 def _build_response_headers(upstream_resp, is_sse: bool) -> dict:
-    strip_keys = {"transfer-encoding"}
-    if is_sse:
-        strip_keys.add("content-length")
+    # 响应体统一经 httpx 的 aiter_bytes() 读取（gzip/deflate 已被透明解码，SSE 过滤分支
+    # 还会按 UTF-8 重编码），不能再透传上游的 content-encoding / content-length，
+    # 否则客户端会对明文或已损坏的字节再解压一次。
+    strip_keys = {"transfer-encoding", "content-encoding", "content-length"}
     return {k: v for k, v in upstream_resp.headers.items() if k.lower() not in strip_keys}
 
 
@@ -1179,8 +1180,13 @@ async def proxy(request):
     headers = {
         k: v
         for k, v in request.headers.items()
-        if k.lower() not in _REQUEST_STRIP_HEADERS and k.lower() != "content-length"
+        if k.lower() not in _REQUEST_STRIP_HEADERS and k.lower() != "accept-encoding"
     }
+    # 向上游声明不接受压缩：Claude Code (Bun) 会带 `Accept-Encoding: gzip, deflate, br, zstd`，
+    # DeepSeek/CloudFront 会连 SSE 一起用 Brotli 压缩。httpx 未装 brotli 解码器时原样透传
+    # 压缩字节，而 SSE 过滤/usage 统计按 UTF-8 解码会将其破坏，客户端解压时报
+    # `Decompression error: BrotliDecompressionError`。要求明文响应即可根除。
+    headers["accept-encoding"] = "identity"
 
     is_messages = method == "POST" and path.rstrip("/").endswith("/messages")
     is_count_tokens = method == "POST" and path.rstrip("/").endswith("/messages/count_tokens")
